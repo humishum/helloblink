@@ -1,0 +1,15 @@
+modules = ["nodejs-22"]
+run = "npm run dev -- --host 0.0.0.0 --port 3000"
+entrypoint = "app/page.tsx"
+
+[nix]
+channel = "stable-24_05"
+
+[deployment]
+run = ["npm", "run", "start", "--", "--host", "0.0.0.0", "--port", "3000"]
+deploymentTarget = "autoscale"
+build = ["npm", "run", "build"]
+
+[[ports]]
+localPort = 3000
+externalPort = 80

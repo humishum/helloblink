@@ -518,30 +518,31 @@ footer { color: var(--muted); display: flex; font-size: 9px; justify-content: sp
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    gap: 8px;
+    gap: 6px;
     background: var(--orange);
     color: white;
-    border: 1.5px solid var(--ink);
+    border: 1px solid var(--ink);
     border-radius: 9px;
-    padding: 13px 20px;
-    font-size: 13px;
+    padding: 10px 16px;
+    font-size: 10px;
     font-weight: 800;
-    box-shadow: 3px 3px 0 var(--ink);
+    margin: 0;
+    box-shadow: 2px 2px 0 var(--ink);
     cursor: pointer;
-    width: 100%;
-    margin-top: 14px;
+    height: 37px;
+    box-sizing: border-box;
     transition: transform 0.15s ease, box-shadow 0.15s ease;
   }
   .confirm-drawing-button:hover {
     background: var(--orange-dark);
   }
   .confirm-drawing-button:active {
-    transform: translate(2px, 2px);
+    transform: translate(1px, 1px);
     box-shadow: 1px 1px 0 var(--ink);
   }
   .confirm-drawing-button .confirm-arrow {
     color: var(--acid);
-    font-size: 16px;
+    font-size: 14px;
     font-weight: 800;
   }
 
