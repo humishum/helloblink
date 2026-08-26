@@ -32,7 +32,7 @@ test("server-renders the local Blink editor", async () => {
 
   const html = await response.text();
   assert.match(html, /<title>Blink Studio — Local Pocket Printer<\/title>/i);
-  assert.match(html, /Make something/);
+  assert.match(html, /Your artwork/);
   assert.match(html, /Upload image/);
   assert.match(html, /Print now/);
   assert.match(html, /HB-6A43/);
