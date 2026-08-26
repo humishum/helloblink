@@ -32,7 +32,10 @@ export default function RootLayout({
         className={`${geistSans.variable} ${geistMono.variable} antialiased`}
       >
         {children}
-      </body>
+      {/* impeccable-live-start */}
+<script src="http://localhost:8400/live.js?token=d659a271-118f-4a4d-83d0-f0202e568f3f"></script>
+{/* impeccable-live-end */}
+</body>
     </html>
   );
 }

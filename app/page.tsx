@@ -71,6 +71,7 @@ export default function Home() {
   const [tool, setTool] = useState<Tool>("pen");
   const [brushSize, setBrushSize] = useState(8);
   const [history, setHistory] = useState<string[]>([]);
+  const [redoHistory, setRedoHistory] = useState<string[]>([]);
   const [preview, setPreview] = useState("");
   const [fileName, setFileName] = useState("Untitled print");
   const [density, setDensity] = useState(3);
@@ -89,6 +90,7 @@ export default function Home() {
     detail: "Waiting for browser permission.",
   });
   const [isDragging, setIsDragging] = useState(false);
+  const [mobileStep, setMobileStep] = useState<"draw" | "print">("draw");
 
   useEffect(() => {
     registerHelloBlinkWebBluetooth();
@@ -129,6 +131,7 @@ export default function Home() {
     if (!canvas) return;
     const snapshot = canvas.toDataURL("image/png");
     setHistory((items) => [...items.slice(-19), snapshot]);
+    setRedoHistory([]);
   }, []);
 
   const setDrawingStyle = useCallback(() => {
@@ -295,9 +298,42 @@ export default function Home() {
     const canvas = canvasRef.current;
     const snapshot = history.at(-1);
     if (!canvas || !snapshot) return;
+    const current = canvas.toDataURL("image/png");
+    setRedoHistory((items) => [...items.slice(-19), current]);
     drawDataUrl(canvas, snapshot, syncPreview);
     setHistory((items) => items.slice(0, -1));
   };
+
+  const redo = () => {
+    const canvas = canvasRef.current;
+    const nextSnapshot = redoHistory.at(-1);
+    if (!canvas || !nextSnapshot) return;
+    const current = canvas.toDataURL("image/png");
+    setHistory((items) => [...items.slice(-19), current]);
+    drawDataUrl(canvas, nextSnapshot, syncPreview);
+    setRedoHistory((items) => items.slice(0, -1));
+  };
+
+  useEffect(() => {
+    const handleKeyDown = (event: KeyboardEvent) => {
+      const isInput = ["INPUT", "TEXTAREA"].includes((event.target as HTMLElement)?.tagName);
+      if (isInput) return;
+      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "z") {
+        if (event.shiftKey) {
+          event.preventDefault();
+          redo();
+        } else {
+          event.preventDefault();
+          undo();
+        }
+      } else if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "y") {
+        event.preventDefault();
+        redo();
+      }
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [history, redoHistory, syncPreview]);
 
   const changeFormat = (id: string) => {
     const next = FORMATS.find((item) => item.id === id);
@@ -306,6 +342,7 @@ export default function Home() {
     resizeSource.current = canvas.toDataURL("image/png");
     setFormat(next);
     setHistory([]);
+    setRedoHistory([]);
   };
 
   const checkPrinter = async () => {
@@ -358,7 +395,7 @@ export default function Home() {
   const handleDrop = (event: DragEvent<HTMLDivElement>) => {
     event.preventDefault();
     setIsDragging(false);
-    const file = event.dataTransfer.files?.[0];
+const file = event.dataTransfer.files?.[0];
     if (file) placeImage(file);
   };
 
@@ -379,37 +416,56 @@ export default function Home() {
         </div>
       </header>
 
-      <section className="intro">
-        <div>
-          <p className="eyebrow">Private, local, yours</p>
-          <h1>Make something<br /><span>worth printing.</span></h1>
-        </div>
-        <p className="intro-copy">
-          Sketch, drop in a photo, and send it straight to your pocket printer—without the vendor app.
-        </p>
-      </section>
-
-      <section className="workspace" id="workspace">
+      <section className={`workspace ${mobileStep === "draw" ? "mobile-step-draw" : "mobile-step-print"}`} id="workspace">
         <aside className="panel tools-panel" aria-label="Drawing tools">
           <div className="panel-heading">
             <span className="step-number">01</span>
             <div><p>CREATE</p><h2>Your artwork</h2></div>
           </div>
 
-          <div className="field-group">
-            <p className="group-label">Canvas size</p>
-            <div className="format-grid">
-              {FORMATS.map((item) => (
-                <button
-                  className={format.id === item.id ? "active" : ""}
-                  key={item.id}
-                  onClick={() => changeFormat(item.id)}
-                  type="button"
-                >
-                  <span className={`paper-icon ${item.id}`} aria-hidden="true" />
-                  {item.label}
-                </button>
-              ))}
+          <div className="field-group canvas-size-field-group">
+            <div className="canvas-size-desktop-grid">
+              <p className="group-label">Canvas size</p>
+              <div className="format-grid">
+                {FORMATS.map((item) => (
+                  <button
+                    className={format.id === item.id ? "active" : ""}
+                    key={item.id}
+                    onClick={() => changeFormat(item.id)}
+                    type="button"
+                  >
+                    <span className={`paper-icon ${item.id}`} aria-hidden="true" />
+                    {item.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="canvas-size-mobile-menu">
+              <div className="canvas-size-header-row">
+                <p className="group-label" style={{ margin: 0 }}>Canvas size: <strong>{format.label}</strong></p>
+                <details>
+                  <summary className="canvas-size-dots-button">
+                    <span>⋮</span> Options
+                  </summary>
+                  <div className="canvas-size-popover">
+                    <p className="canvas-size-popover-title">Select Canvas Format</p>
+                    <div className="format-grid" style={{ gridTemplateColumns: "repeat(3, 1fr)" }}>
+                      {FORMATS.map((item) => (
+                        <button
+                          className={format.id === item.id ? "active" : ""}
+                          key={item.id}
+                          onClick={() => changeFormat(item.id)}
+                          type="button"
+                        >
+                          <span className={`paper-icon ${item.id}`} aria-hidden="true" />
+                          {item.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                </details>
+              </div>
             </div>
           </div>
 
@@ -436,6 +492,7 @@ export default function Home() {
               <button type="button" onClick={() => transformCanvas("zoomIn")}><span>+</span>Larger</button>
               <button type="button" onClick={toggleInvert}><span>◐</span>Invert</button>
               <button type="button" disabled={!history.length} onClick={undo}><span>↶</span>Undo</button>
+              <button type="button" disabled={!redoHistory.length} onClick={redo}><span>↷</span>Redo</button>
             </div>
           </div>
         </aside>
@@ -445,6 +502,33 @@ export default function Home() {
             <div><span className="live-dot" /> LIVE CANVAS</div>
             <span>{format.width} × {format.height}px</span>
           </div>
+
+          <div className="mobile-canvas-hud">
+            <div style={{ display: "flex", gap: "6px" }}>
+              <button className="hud-btn" disabled={!history.length} onClick={undo} type="button">
+                <span>↶</span> Undo
+              </button>
+              <button className="hud-btn" disabled={!redoHistory.length} onClick={redo} type="button">
+                <span>↷</span> Redo
+              </button>
+              <button className="hud-btn" onClick={clearCanvas} type="button">
+                Clear
+              </button>
+            </div>
+            <details className="hud-dropdown">
+              <summary className="hud-btn">
+                <span>⚙</span> Adjust ▾
+              </summary>
+              <div className="hud-menu-popover">
+                <button onClick={() => transformCanvas("rotate")} type="button">↻ Rotate</button>
+                <button onClick={() => transformCanvas("flip")} type="button">↔ Flip</button>
+                <button onClick={() => transformCanvas("zoomOut")} type="button">− Smaller</button>
+                <button onClick={() => transformCanvas("zoomIn")} type="button">+ Larger</button>
+                <button onClick={toggleInvert} style={{ gridColumn: "1 / -1" }} type="button">◐ Invert</button>
+              </div>
+            </details>
+          </div>
+
           <div
             className={`canvas-wrap ${isDragging ? "dragging" : ""}`}
             onDragEnter={() => setIsDragging(true)}
@@ -463,15 +547,89 @@ export default function Home() {
             />
             {isDragging && <div className="drop-overlay">Drop to place image</div>}
           </div>
+
           <div className="stage-actions">
             <input accept="image/*" className="visually-hidden" onChange={handleFile} ref={fileRef} type="file" />
-            <button className="upload-button" onClick={() => fileRef.current?.click()} type="button"><span>＋</span> Upload image</button>
+            <button className="upload-button" onClick={() => fileRef.current?.click()} type="button">
+              <span>↑</span> Upload image
+            </button>
             <button className="clear-button" onClick={clearCanvas} type="button">Clear canvas</button>
+            <button
+              className="confirm-drawing-button"
+              onClick={() => {
+                syncPreview();
+                setMobileStep("print");
+                window.scrollTo({ top: 0, behavior: "smooth" });
+              }}
+              type="button"
+            >
+              <span>Confirm drawing</span>
+              <span className="confirm-arrow">→</span>
+            </button>
           </div>
           <p className="stage-hint">Draw with mouse, finger, or pen · Drop images anywhere on the canvas</p>
+
+          <div className="mobile-bottom-bar">
+            <div className="mobile-tool-toggle" style={{ alignItems: "center", display: "inline-flex" }}>
+              <button
+                aria-label="Pen tool"
+                className={tool === "pen" ? "active" : ""}
+                onClick={() => setTool("pen")}
+                style={{ alignItems: "center", display: "inline-flex", gap: "4px", padding: "6px 12px" }}
+                title="Pen"
+                type="button"
+              >
+                <svg fill="none" height="18" stroke="currentColor" strokeLinecap="round" strokeLinejoin="round" strokeWidth="2.5" viewBox="0 0 24 24" width="18">
+                  <path d="M17 3a2.85 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z" />
+                  <path d="m15 5 4 4" />
+                </svg>
+              </button>
+
+              <button
+                aria-label="Eraser tool"
+                className={tool === "eraser" ? "active" : ""}
+                onClick={() => setTool("eraser")}
+                style={{ alignItems: "center", display: "inline-flex", gap: "4px", padding: "6px 12px" }}
+                title="Eraser"
+                type="button"
+              >
+                <svg fill="none" height="18" stroke="currentColor" strokeLinecap="round" strokeLinejoin="round" strokeWidth="2.5" viewBox="0 0 24 24" width="18">
+                  <path d="m7 21-4.3-4.3c-1-1-1-2.5 0-3.4l9.6-9.6c1-1 2.5-1 3.4 0l5.6 5.6c1 1 1 2.5 0 3.4L13 21" />
+                  <path d="M22 21H7" />
+                  <path d="m5 11 9 9" />
+                </svg>
+              </button>
+            </div>
+
+            <div className="mobile-brush-group">
+              <span style={{ fontSize: "10px", fontWeight: "bold", color: "var(--muted)" }}>{brushSize}px</span>
+              <input
+                aria-label="Brush size"
+                className="range"
+                max="32"
+                min="2"
+                onChange={(event) => setBrushSize(Number(event.target.value))}
+                type="range"
+                value={brushSize}
+              />
+            </div>
+          </div>
         </section>
 
         <aside className="panel print-panel" aria-label="Print settings">
+          <div className="mobile-print-header">
+            <button
+              className="back-to-draw-button"
+              onClick={() => {
+                setMobileStep("draw");
+                window.scrollTo({ top: 0, behavior: "smooth" });
+              }}
+              type="button"
+            >
+              <span>← Back to drawing</span>
+            </button>
+          </div>
+
           <div className="panel-heading">
             <span className="step-number">02</span>
             <div><p>PRINT</p><h2>Ready to roll</h2></div>
