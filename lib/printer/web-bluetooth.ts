@@ -28,6 +28,12 @@ export const ISSC_RX_UUID = "49535343-1e4d-4bd9-ba61-23c647249616";
  */
 export const BLE_PACKET_SIZE = 182;
 const MIN_PACKET_SIZE = 20;
+/**
+ * Floor for wall-clock time per 182-byte chunk. Chrome writes often already
+ * take this long; we only sleep the remainder so a fast write cannot fill the
+ * printer's UART faster than the head drains it (~4.5 KB/s).
+ */
+export const CHUNK_PACING_MS = 40;
 /** goodbye_blink.ble.send_ble sleeps 1s after a print. */
 const FLUSH_DELAY_MS = 1_000;
 /** goodbye_blink.constants.MAX_PRINT_WIDTH */
@@ -437,6 +443,7 @@ class HelloBlinkWebBluetoothTransport implements PrinterTransport {
     const data = concatBytes(...commands);
     let chunkSize = BLE_PACKET_SIZE;
     for (let offset = 0; offset < data.length; ) {
+      const chunkStartedAt = performance.now();
       const chunk = data.subarray(offset, offset + chunkSize);
       try {
         await this.writeChunk(chunk);
@@ -448,6 +455,11 @@ class HelloBlinkWebBluetoothTransport implements PrinterTransport {
         throw error;
       }
       offset += chunk.length;
+      if (offset < data.length) {
+        const budget = (chunk.length * CHUNK_PACING_MS) / BLE_PACKET_SIZE;
+        const remaining = budget - (performance.now() - chunkStartedAt);
+        if (remaining > 0) await wait(remaining);
+      }
     }
   }
 
@@ -488,6 +500,7 @@ class HelloBlinkWebBluetoothTransport implements PrinterTransport {
       ...summary,
       prefixHex: hexBytes(prefix),
       packetSize: BLE_PACKET_SIZE,
+      chunkPacingMs: CHUNK_PACING_MS,
       writeWithoutResponse: this.writeWithoutResponse,
     });
     if (typeof globalThis !== "undefined") {
