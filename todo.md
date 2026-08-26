@@ -1,5 +1,9 @@
 # Blink Studio handoff
 
+**Blocked:** browser prints feed blank paper. See
+`research/blank-print-handoff.md` for the latest payload, what is ruled out,
+the live protocol, and the next checks (native `ble_test_print.swift` first).
+
 This is the remaining work after protocol discovery and the first local build.
 
 ## Already completed

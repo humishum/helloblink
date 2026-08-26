@@ -1,0 +1,11 @@
+{
+  "width": 384,
+  "height": 512,
+  "rowBytes": 48,
+  "blackBits": 96696,
+  "sha256": "f3886bac252049d39049b5c7ad22987fbdf99929263f9be29fc193f9a70e2710",
+  "firstRowHex": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+  "solidBarRowHex": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+  "lastRowHex": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+  "copies1PrefixHex": "1d49f0191b401d76300030000100"
+}

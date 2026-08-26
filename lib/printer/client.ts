@@ -118,16 +118,17 @@ export async function sendPrintJob(job: PrinterJob) {
   return selectedTransport.print(job);
 }
 
-/** Converts the visible canvas into the printer client's packed 1-bit format. */
-export function canvasToMonochromeRaster(
-  canvas: HTMLCanvasElement,
+/** Converts RGBA pixels into the printer client's packed 1-bit format. */
+export function rgbaToMonochromeRaster(
+  width: number,
+  height: number,
+  rgba: ArrayLike<number>,
   useDithering: boolean,
 ): MonochromeRaster {
-  const context = canvas.getContext("2d", { willReadFrequently: true });
-  if (!context) throw new Error("The artwork could not be read from the canvas.");
+  if (rgba.length !== width * height * 4) {
+    throw new Error("The pixel buffer does not match the artwork dimensions.");
+  }
 
-  const { width, height } = canvas;
-  const rgba = context.getImageData(0, 0, width, height).data;
   const luminance = new Float32Array(width * height);
 
   for (let pixel = 0, source = 0; pixel < luminance.length; pixel += 1, source += 4) {
@@ -164,4 +165,21 @@ export function canvasToMonochromeRaster(
   }
 
   return { width, height, rowBytes, pixels };
+}
+
+/** Converts the visible canvas into the printer client's packed 1-bit format. */
+export function canvasToMonochromeRaster(
+  canvas: HTMLCanvasElement,
+  useDithering: boolean,
+): MonochromeRaster {
+  const context = canvas.getContext("2d", { willReadFrequently: true });
+  if (!context) throw new Error("The artwork could not be read from the canvas.");
+
+  const { width, height } = canvas;
+  return rgbaToMonochromeRaster(
+    width,
+    height,
+    context.getImageData(0, 0, width, height).data,
+    useDithering,
+  );
 }

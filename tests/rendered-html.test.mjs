@@ -61,6 +61,7 @@ test("keeps drawing and printer transport concerns separated", async () => {
   assert.match(printerClient, /if \(!diagnostics\.connected\)/);
   assert.match(webBluetooth, /49535343-fe7d-4ae5-8fa9-9fafd205e455/i);
   assert.match(webBluetooth, /namePrefix:\s*target\.namePrefix/);
+  assert.match(webBluetooth, /device\.name !== target\.name/);
   assert.match(webBluetooth, /writeValueWithoutResponse/);
   assert.match(webBluetooth, /0x1d, 0x76, 0x30, 0x00/);
   assert.match(layout, /title:\s*"Blink Studio — Local Pocket Printer"/);
