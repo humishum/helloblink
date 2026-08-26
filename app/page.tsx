@@ -24,9 +24,7 @@ const PRINTER_ADDRESS = "26:00:01:03:6A:43";
 const PRINTER_NAME = "HB-6A43";
 
 const FORMATS = [
-  { id: "note", label: "Note", width: 384, height: 512 },
   { id: "square", label: "Square", width: 384, height: 384 },
-  { id: "strip", label: "Long strip", width: 384, height: 720 },
 ] as const;
 
 type Tool = "pen" | "eraser";
@@ -450,7 +448,7 @@ const file = event.dataTransfer.files?.[0];
                   </summary>
                   <div className="canvas-size-popover">
                     <p className="canvas-size-popover-title">Select Canvas Format</p>
-                    <div className="format-grid" style={{ gridTemplateColumns: "repeat(3, 1fr)" }}>
+                    <div className="format-grid">
                       {FORMATS.map((item) => (
                         <button
                           className={format.id === item.id ? "active" : ""}

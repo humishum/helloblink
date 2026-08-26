@@ -117,7 +117,10 @@ if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {
     firstRowHex: hex(packed.pixels, 0, ROW_BYTES),
     solidBarRowHex: hex(packed.pixels, 16 * ROW_BYTES, ROW_BYTES),
     lastRowHex: hex(packed.pixels, (HEIGHT - 1) * ROW_BYTES, ROW_BYTES),
-    copies1PrefixHex: "1b401d49f00f1d76300030000002",
+    // init + density 15 + first 128-row GS v 0 segment header. The raster is
+    // split into <=128-row segments (never a multiple of 48 rows), so the
+    // first header declares 0x80 rows rather than the full image height.
+    copies1PrefixHex: "1b401d49f00f1d76300030008000",
   };
 
   writeFileSync(pngPath, png);

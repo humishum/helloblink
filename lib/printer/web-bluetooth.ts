@@ -1,27 +1,51 @@
 import {
   configurePrinterTransport,
-  rgbaToMonochromeRaster,
   type PrinterDiagnostics,
   type PrinterJob,
   type PrinterTarget,
   type PrinterTransport,
 } from "./client";
 
+/**
+ * Port of Cabalist/goodbye-blink's print format and BLE send path.
+ * https://github.com/Cabalist/goodbye-blink
+ *
+ * The Python CLI is the source of truth. Web Bluetooth still needs the ISSC
+ * UART UUIDs declared up front; Bleak discovers them by walking GATT.
+ */
+
 export const ISSC_SERVICE_UUID = "49535343-fe7d-4ae5-8fa9-9fafd205e455";
 export const ISSC_TX_UUID = "49535343-8841-43f4-a8d4-ecbe34729bb3";
 export const ISSC_RX_UUID = "49535343-1e4d-4bd9-ba61-23c647249616";
-export const ISSC_CONN_PARAM_UUID = "49535343-6daa-4d02-abf6-19569aca69fe";
 
-const CHUNK_SIZE = 182;
-const MIN_CHUNK_SIZE = 20;
-const UNACKED_CHUNK_DELAY_MS = 40;
-const POST_CONNECT_DELAY_MS = 250;
-const POST_RASTER_DELAY_MS = 250;
-const FLUSH_DELAY_MS = 1500;
-const DENSITY_VALUES = [12, 14, 15, 17, 18] as const;
-const ISSC_CONNECTION_PARAMS = new Uint8Array([
-  0x06, 0x00, 0x10, 0x00, 0x00, 0x00, 0xf4, 0x01,
-]);
+/**
+ * ISSC UART write size. goodbye-blink uses 20-byte packets because Bleak
+ * writes return immediately and would overrun the printer without tiny slices
+ * plus a 30 ms sleep. Chrome Web Bluetooth is the opposite: each write already
+ * takes tens of milliseconds, so the extra 20/30 pacing made the head stall
+ * between one-row GS v 0 commands. 182 bytes is the characteristic's typical
+ * payload and keeps several raster rows in flight per write.
+ */
+export const BLE_PACKET_SIZE = 182;
+const MIN_PACKET_SIZE = 20;
+/** goodbye_blink.ble.send_ble sleeps 1s after a print. */
+const FLUSH_DELAY_MS = 1_000;
+/** goodbye_blink.constants.MAX_PRINT_WIDTH */
+export const MAX_PRINT_WIDTH = 576;
+
+export const CMD_INIT = new Uint8Array([0x1b, 0x40]);
+export const CMD_DENSITY_PREFIX = new Uint8Array([0x1d, 0x49, 0xf0]);
+export const CMD_MULTI_COPY = new Uint8Array([0x1d, 0x49, 0xf8]);
+export const CMD_RASTER = new Uint8Array([0x1d, 0x76, 0x30, 0x00]);
+export const CMD_STATUS = new Uint8Array([0x1e, 0x47, 0x03]);
+/** ASCII "LABELAT1" — advance to the next label. */
+export const CMD_TAG_NEXT = new Uint8Array([0x4c, 0x41, 0x42, 0x45, 0x4c, 0x41, 0x54, 0x31]);
+
+/**
+ * Public density profile from goodbye_blink, stretched across the UI's 5 steps.
+ * Python: light=20, medium=25, deep=30. Density 3 (the UI default) is medium.
+ */
+export const DENSITY_VALUES = [20, 22, 25, 27, 30] as const;
 
 type BluetoothCharacteristicLike = EventTarget & {
   uuid: string;
@@ -70,19 +94,19 @@ function wait(milliseconds: number) {
   return new Promise<void>((resolve) => window.setTimeout(resolve, milliseconds));
 }
 
-/** Copy into a tight ArrayBuffer so Chrome cannot write leftover backing-store bytes. */
-function standaloneBytes(bytes: Uint8Array) {
-  const copy = new Uint8Array(bytes.byteLength);
-  copy.set(bytes);
-  return copy;
-}
-
 function isGattValueLengthError(error: unknown) {
   if (error instanceof DOMException && error.name === "InvalidModificationError") {
     return true;
   }
   if (!(error instanceof Error)) return false;
   return /invalid.*length|value too long|InvalidModificationError/i.test(error.message);
+}
+
+/** Copy into a tight ArrayBuffer so Chrome cannot write leftover backing-store bytes. */
+function standaloneBytes(bytes: Uint8Array) {
+  const copy = new Uint8Array(bytes.byteLength);
+  copy.set(bytes);
+  return copy;
 }
 
 function concatBytes(...parts: Uint8Array[]) {
@@ -99,49 +123,19 @@ function clamp(value: number, minimum: number, maximum: number) {
   return Math.min(maximum, Math.max(minimum, Math.round(value)));
 }
 
-/** Build the exact unframed ESC/POS stream used by HelloBlink 1.1.8. */
-export function buildHelloBlinkRasterCommand(job: PrinterJob) {
-  const { raster } = job;
-  if (raster.width !== 384 || raster.rowBytes !== 48) {
-    throw new Error("HB-6A43 requires artwork that is exactly 384 pixels wide.");
+function bitCount(byte: number) {
+  let value = byte;
+  let bits = 0;
+  while (value) {
+    bits += value & 1;
+    value >>= 1;
   }
-  if (raster.height < 1 || raster.height > 0xffff) {
-    throw new Error("The artwork height is outside the printer's supported range.");
-  }
-  if (raster.pixels.length !== raster.rowBytes * raster.height) {
-    throw new Error("The packed artwork data does not match its dimensions.");
-  }
-
-  const densityIndex = clamp(job.options.density, 1, 5) - 1;
-  const copies = clamp(job.options.copies, 1, 5);
-  // ESC @ first so the following vendor density is not wiped by reset.
-  // Sending density then init is a common reason the head advances with heat off.
-  const init = new Uint8Array([0x1b, 0x40]);
-  const density = new Uint8Array([0x1d, 0x49, 0xf0, DENSITY_VALUES[densityIndex]]);
-  const copyCommand =
-    copies > 1 ? new Uint8Array([0x1d, 0x49, 0xf8, copies]) : new Uint8Array();
-  const rasterHeader = new Uint8Array([
-    0x1d, 0x76, 0x30, 0x00,
-    raster.rowBytes & 0xff,
-    (raster.rowBytes >> 8) & 0xff,
-    raster.height & 0xff,
-    (raster.height >> 8) & 0xff,
-  ]);
-
-  return concatBytes(init, density, copyCommand, rasterHeader, raster.pixels);
-}
-
-export function buildHelloBlinkFeed(feedDots: number) {
-  // The vendor app ends every normal job with four line feeds. Keep the UI's
-  // feed setting meaningful while preserving that known-good default (96 / 24).
-  return new Uint8Array(clamp(feedDots / 24, 1, 8)).fill(0x0a);
+  return bits;
 }
 
 export function countBlackBits(pixels: Uint8Array) {
   let bits = 0;
-  for (const byte of pixels) {
-    bits += bitCount(byte);
-  }
+  for (const byte of pixels) bits += bitCount(byte);
   return bits;
 }
 
@@ -155,135 +149,86 @@ export function hexBytes(bytes: Uint8Array) {
   return Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
 }
 
-export type HelloBlinkStatusResponse = {
-  ascii: string;
-  hex: string;
-};
-
-export type HelloBlinkDensityDiagnosticArm = "default" | "public25" | "current15";
-
-const DENSITY_DIAGNOSTIC_HEIGHT = 64;
-const FULL_HEIGHT_DIAGNOSTIC_HEIGHT = 384;
-const PARTIAL_RASTER_ROWS = 192;
-const PARTIAL_RASTER_WAIT_MS = 10_000;
-const PACED_CHUNK_SIZE = 182;
-const PACED_CHUNK_DELAY_MS = 40;
-const TEST_PRINT_IMAGE_URL = "/test-print.png";
-
-function densityDiagnosticRaster(height = DENSITY_DIAGNOSTIC_HEIGHT) {
-  const rowBytes = 48;
-  const pixels = new Uint8Array(rowBytes * height);
-  for (let y = 0; y < height; y += 1) {
-    const bandRow = y % 64;
-    for (let x = 0; x < 384; x += 1) {
-      // Repeat a solid band and a striped band every 64 rows so long jobs
-      // visibly prove delivery throughout the declared height.
-      const black =
-        bandRow < 16 ||
-        (bandRow >= 32 && bandRow < 48 && Math.floor(x / 16) % 2 === 0);
-      if (black) pixels[y * rowBytes + (x >> 3)] |= 0x80 >> (x & 7);
-    }
-  }
-  return { width: 384, height, rowBytes, pixels };
+export function densityByte(density: number) {
+  return DENSITY_VALUES[clamp(density, 1, 5) - 1];
 }
 
-function buildReferenceRasterCommand(height = FULL_HEIGHT_DIAGNOSTIC_HEIGHT) {
-  const raster = densityDiagnosticRaster(height);
-  const rasterHeader = new Uint8Array([
-    0x1d, 0x76, 0x30, 0x00,
-    raster.rowBytes & 0xff,
-    (raster.rowBytes >> 8) & 0xff,
-    raster.height & 0xff,
-    (raster.height >> 8) & 0xff,
-  ]);
-  const rasterCommand = concatBytes(new Uint8Array([0x1b, 0x40]), rasterHeader, raster.pixels);
-  const feed = concatBytes(
-    new Uint8Array([0x1b, 0x64, 0x04]),
-    buildHelloBlinkFeed(72),
-  );
-  return { raster, rasterCommand, command: concatBytes(rasterCommand, feed) };
+/** Density, optional copies, then ESC @ — same order as goodbye_blink.raster. */
+export function buildHelloBlinkPrefix(options: PrinterJob["options"]) {
+  const copies = clamp(options.copies, 1, 255);
+  const parts: Uint8Array[] = [
+    CMD_DENSITY_PREFIX,
+    new Uint8Array([densityByte(options.density)]),
+  ];
+  if (copies > 1) {
+    parts.push(CMD_MULTI_COPY, new Uint8Array([copies]));
+  }
+  parts.push(CMD_INIT);
+  return concatBytes(...parts);
 }
 
-async function loadTestPrintRaster() {
-  const response = await fetch(TEST_PRINT_IMAGE_URL);
-  if (!response.ok) {
-    throw new Error(`Could not load the diagnostic image (${response.status}).`);
+/** One `GS v 0` command whose declared height is 1 row. */
+export function buildHelloBlinkRasterLine(rowBytes: number, row: Uint8Array) {
+  if (row.length !== rowBytes) {
+    throw new Error("A raster row does not match the packed row width.");
   }
-  const bitmap = await createImageBitmap(await response.blob());
-  const canvas = document.createElement("canvas");
-  canvas.width = bitmap.width;
-  canvas.height = bitmap.height;
-  const context = canvas.getContext("2d", { willReadFrequently: true });
-  if (!context) throw new Error("Could not decode the diagnostic image.");
-  context.drawImage(bitmap, 0, 0);
-  bitmap.close();
-  return rgbaToMonochromeRaster(
-    canvas.width,
-    canvas.height,
-    context.getImageData(0, 0, canvas.width, canvas.height).data,
-    false,
+  return concatBytes(
+    CMD_RASTER,
+    new Uint8Array([rowBytes & 0xff, (rowBytes >> 8) & 0xff, 0x01, 0x00]),
+    row,
   );
 }
 
-async function buildReferenceTestPrintCommand() {
-  const raster = await loadTestPrintRaster();
-  if (raster.width !== 384) {
-    throw new Error(`The diagnostic image must be 384 pixels wide, got ${raster.width}.`);
+/**
+ * Per-line command list from goodbye_blink.raster.build_print_commands:
+ * prefix is glued onto the first line; LABELAT1 is glued onto the last.
+ */
+export function buildHelloBlinkPrintCommands(job: PrinterJob) {
+  const { raster } = job;
+  if (raster.width < 8 || raster.width > MAX_PRINT_WIDTH || raster.width % 8 !== 0) {
+    throw new Error(`Print width must be a multiple of 8 between 8 and ${MAX_PRINT_WIDTH}.`);
   }
-  const rasterHeader = new Uint8Array([
-    0x1d, 0x76, 0x30, 0x00,
-    raster.rowBytes & 0xff,
-    (raster.rowBytes >> 8) & 0xff,
-    raster.height & 0xff,
-    (raster.height >> 8) & 0xff,
-  ]);
-  const rasterCommand = concatBytes(new Uint8Array([0x1b, 0x40]), rasterHeader, raster.pixels);
-  const feed = concatBytes(
-    new Uint8Array([0x1b, 0x64, 0x04]),
-    buildHelloBlinkFeed(72),
-  );
-  return { raster, rasterCommand, command: concatBytes(rasterCommand, feed) };
+  if (raster.rowBytes !== raster.width / 8) {
+    throw new Error("The packed row width does not match the artwork width.");
+  }
+  if (raster.height < 1 || raster.height > 0xffff) {
+    throw new Error("The artwork height is outside the printer's supported range.");
+  }
+  if (raster.pixels.length !== raster.rowBytes * raster.height) {
+    throw new Error("The packed artwork data does not match its dimensions.");
+  }
+
+  const prefix = buildHelloBlinkPrefix(job.options);
+  const lines: Uint8Array[] = [];
+  for (let row = 0; row < raster.height; row += 1) {
+    const start = row * raster.rowBytes;
+    lines.push(
+      buildHelloBlinkRasterLine(
+        raster.rowBytes,
+        raster.pixels.subarray(start, start + raster.rowBytes),
+      ),
+    );
+  }
+  lines[0] = concatBytes(prefix, lines[0]);
+  lines[lines.length - 1] = concatBytes(lines[lines.length - 1], CMD_TAG_NEXT);
+  return { prefix, lines };
 }
 
-/** Builds the no-density command sequence used by the YHK reference project. */
-export function buildHelloBlinkReferenceDiagnosticCommand(
-  height = FULL_HEIGHT_DIAGNOSTIC_HEIGHT,
-) {
-  return buildReferenceRasterCommand(height);
-}
-
-/** Builds a short test band for comparing the printer's density command variants. */
-export function buildHelloBlinkDensityDiagnosticCommand(
-  arm: HelloBlinkDensityDiagnosticArm,
-  height = DENSITY_DIAGNOSTIC_HEIGHT,
-) {
-  const raster = densityDiagnosticRaster(height);
-  const density =
-    arm === "default"
-      ? new Uint8Array()
-      : new Uint8Array([0x1d, 0x49, 0xf0, arm === "public25" ? 25 : 15]);
-  const rasterHeader = new Uint8Array([
-    0x1d, 0x76, 0x30, 0x00,
-    raster.rowBytes & 0xff,
-    (raster.rowBytes >> 8) & 0xff,
-    raster.height & 0xff,
-    (raster.height >> 8) & 0xff,
-  ]);
+export function buildHelloBlinkPrintStream(job: PrinterJob) {
+  const { prefix, lines } = buildHelloBlinkPrintCommands(job);
   return {
-    arm,
-    raster,
-    command: concatBytes(new Uint8Array([0x1b, 0x40]), density, rasterHeader, raster.pixels),
+    prefix,
+    lines,
+    command: concatBytes(...lines),
   };
 }
 
-export function summarizeHelloBlinkPayload(
-  command: Uint8Array,
-  raster: PrinterJob["raster"],
-) {
-  const prefixLength = command.length - raster.pixels.length;
+export function summarizeHelloBlinkPayload(command: Uint8Array, raster: PrinterJob["raster"]) {
+  const prefixLength = command.length - raster.pixels.length - 8 * raster.height - CMD_TAG_NEXT.length;
   return {
+    lines: raster.height,
     commandBytes: command.length,
-    prefixHex: hexBytes(command.subarray(0, prefixLength)),
+    prefixHex: hexBytes(command.subarray(0, prefixLength + 8)),
     firstRowHex: hexBytes(raster.pixels.subarray(0, raster.rowBytes)),
     lastRowHex: hexBytes(raster.pixels.subarray(raster.pixels.length - raster.rowBytes)),
     blackBits: countBlackBits(raster.pixels),
@@ -294,21 +239,17 @@ export function summarizeHelloBlinkPayload(
   };
 }
 
-function bitCount(byte: number) {
-  let value = byte;
-  let bits = 0;
-  while (value) {
-    bits += value & 1;
-    value >>= 1;
-  }
-  return bits;
-}
+export type HelloBlinkStatusResponse = {
+  ascii: string;
+  hex: string;
+};
 
 class HelloBlinkWebBluetoothTransport implements PrinterTransport {
   private device?: BluetoothDeviceLike;
   private writeCharacteristic?: BluetoothCharacteristicLike;
   private receiveCharacteristic?: BluetoothCharacteristicLike;
   private receiveSetupError?: string;
+  private writeWithoutResponse = false;
   private target?: PrinterTarget;
   private listeners = new Set<(diagnostics: PrinterDiagnostics) => void>();
   private statusListeners = new Set<(response: HelloBlinkStatusResponse) => void>();
@@ -319,6 +260,7 @@ class HelloBlinkWebBluetoothTransport implements PrinterTransport {
     this.writeCharacteristic = undefined;
     this.receiveCharacteristic = undefined;
     this.receiveSetupError = undefined;
+    this.writeWithoutResponse = false;
     this.emit("Printer went idle. It will reconnect before the next print.");
   };
 
@@ -337,9 +279,7 @@ class HelloBlinkWebBluetoothTransport implements PrinterTransport {
 
   private snapshot(detail?: string): PrinterDiagnostics {
     const supported = Boolean(bluetoothAccess());
-    const connected = Boolean(
-      this.device?.gatt?.connected && this.writeCharacteristic,
-    );
+    const connected = Boolean(this.device?.gatt?.connected && this.writeCharacteristic);
     return {
       supported,
       connected,
@@ -386,16 +326,12 @@ class HelloBlinkWebBluetoothTransport implements PrinterTransport {
   private async connectInternal(target: PrinterTarget) {
     const bluetooth = bluetoothAccess();
     if (!bluetooth) {
-      throw new Error(
-        "Web Bluetooth is unavailable. Open this local app in Chrome or Edge.",
-      );
+      throw new Error("Web Bluetooth is unavailable. Open this local app in Chrome or Edge.");
     }
 
     if (!this.device && bluetooth.getDevices) {
       const permitted = await bluetooth.getDevices();
-      this.device = permitted.find(
-        (device) => device.name === target.name,
-      );
+      this.device = permitted.find((device) => device.name === target.name);
     }
 
     if (!this.device) {
@@ -437,38 +373,20 @@ class HelloBlinkWebBluetoothTransport implements PrinterTransport {
       throw new Error("HB-6A43 exposed its print channel, but it is not writable.");
     }
     this.writeCharacteristic = writeCharacteristic;
+    this.writeWithoutResponse = Boolean(writeCharacteristic.properties.writeWithoutResponse);
 
     try {
       this.receiveSetupError = undefined;
       const receiveCharacteristic = await service.getCharacteristic(ISSC_RX_UUID);
       await receiveCharacteristic.startNotifications();
-      receiveCharacteristic.addEventListener(
-        "characteristicvaluechanged",
-        this.handleNotification,
-      );
+      receiveCharacteristic.addEventListener("characteristicvaluechanged", this.handleNotification);
       this.receiveCharacteristic = receiveCharacteristic;
     } catch (error) {
       this.receiveSetupError =
         error instanceof Error ? error.message : "Unknown RX notification setup failure.";
       console.warn("[hello-blink] RX notifications unavailable", error);
-      // RX notifications are optional; the printer accepts unacknowledged jobs.
     }
 
-    try {
-      const connectionParams = await service.getCharacteristic(ISSC_CONN_PARAM_UUID);
-      const payload = standaloneBytes(ISSC_CONNECTION_PARAMS);
-      if (connectionParams.writeValueWithResponse) {
-        await connectionParams.writeValueWithResponse(payload);
-      } else if (connectionParams.writeValue) {
-        await connectionParams.writeValue(payload);
-      }
-    } catch {
-      // Connection-interval request is optional; printing still proceeds.
-    }
-
-    // Give the ISSC UART a moment after GATT setup. Immediate writes after
-    // connect are a common reason the first job is silently ignored.
-    await wait(POST_CONNECT_DELAY_MS);
     return this.emit("HB-6A43 connected over the ISSC print channel.");
   }
 
@@ -477,117 +395,60 @@ class HelloBlinkWebBluetoothTransport implements PrinterTransport {
     this.writeCharacteristic = undefined;
     this.receiveCharacteristic = undefined;
     this.receiveSetupError = undefined;
+    this.writeWithoutResponse = false;
     this.emit("Printer disconnected.");
   }
 
-  private async writeChunk(
-    characteristic: BluetoothCharacteristicLike,
-    chunk: Uint8Array,
-  ) {
+  /**
+   * goodbye_blink.ble.find_characteristics prefers write-without-response,
+   * then falls back to acknowledged writes.
+   */
+  private async writeChunk(chunk: Uint8Array) {
+    const characteristic = this.writeCharacteristic;
+    if (!characteristic) {
+      throw new Error("The printer disconnected before the job started. Connect and try again.");
+    }
     const payload = standaloneBytes(chunk);
-    // Chrome on macOS often reports success for write-without-response while
-    // CoreBluetooth drops the ATT commands. Prefer acknowledged writes; the
-    // ISSC TX characteristic advertises both properties.
+
+    if (this.writeWithoutResponse && characteristic.writeValueWithoutResponse) {
+      await characteristic.writeValueWithoutResponse(payload);
+      return;
+    }
     if (characteristic.properties.write && characteristic.writeValueWithResponse) {
       await characteristic.writeValueWithResponse(payload);
-      return true;
+      return;
     }
     if (characteristic.properties.write && characteristic.writeValue) {
       await characteristic.writeValue(payload);
-      return true;
-    }
-    if (
-      characteristic.properties.writeWithoutResponse &&
-      characteristic.writeValueWithoutResponse
-    ) {
-      await characteristic.writeValueWithoutResponse(payload);
-      return false;
+      return;
     }
     throw new Error("The browser cannot write to the printer's BLE channel.");
   }
 
-  private async write(data: Uint8Array) {
-    const characteristic = this.writeCharacteristic;
-    if (!characteristic || !this.device?.gatt?.connected) {
+  /**
+   * Write the UART byte stream. Chunk boundaries are a BLE concern only; the
+   * printer sees the same concatenated goodbye-blink commands either way.
+   */
+  private async writeCommands(commands: Uint8Array[]) {
+    if (!this.writeCharacteristic || !this.device?.gatt?.connected) {
       throw new Error("The printer disconnected before the job started. Connect and try again.");
     }
 
-    let chunkSize = CHUNK_SIZE;
+    const data = concatBytes(...commands);
+    let chunkSize = BLE_PACKET_SIZE;
     for (let offset = 0; offset < data.length; ) {
-      const chunk = data.slice(offset, offset + chunkSize);
-      let acked = false;
+      const chunk = data.subarray(offset, offset + chunkSize);
       try {
-        acked = await this.writeChunk(characteristic, chunk);
+        await this.writeChunk(chunk);
       } catch (error) {
-        if (offset === 0 && chunkSize > MIN_CHUNK_SIZE && isGattValueLengthError(error)) {
-          chunkSize = MIN_CHUNK_SIZE;
+        if (offset === 0 && chunkSize > MIN_PACKET_SIZE && isGattValueLengthError(error)) {
+          chunkSize = MIN_PACKET_SIZE;
           continue;
         }
         throw error;
       }
       offset += chunk.length;
-      // Acked writes already provide backpressure. Extra delay here can stall
-      // GS v 0 long enough that the printer times out and burns empty rows.
-      if (!acked) await wait(UNACKED_CHUNK_DELAY_MS);
     }
-  }
-
-  private async writePaced(data: Uint8Array) {
-    const characteristic = this.writeCharacteristic;
-    if (!characteristic || !this.device?.gatt?.connected) {
-      throw new Error("The printer disconnected before the diagnostic started.");
-    }
-
-    for (let offset = 0; offset < data.length; offset += PACED_CHUNK_SIZE) {
-      const chunk = data.slice(offset, offset + PACED_CHUNK_SIZE);
-      await this.writeChunk(characteristic, chunk);
-      // An ATT response acknowledges CoreBluetooth, not that the ISSC UART's
-      // small receive buffer has drained. Pace every 20-byte diagnostic chunk.
-      if (offset + chunk.length < data.length) await wait(PACED_CHUNK_DELAY_MS);
-    }
-  }
-
-  private async writeReference(data: Uint8Array) {
-    const characteristic = this.writeCharacteristic;
-    if (!characteristic || !this.device?.gatt?.connected) {
-      throw new Error("The printer disconnected before the reference diagnostic started.");
-    }
-    if (
-      !characteristic.properties.writeWithoutResponse ||
-      !characteristic.writeValueWithoutResponse
-    ) {
-      throw new Error("The printer does not expose the reference write-without-response path.");
-    }
-
-    for (let offset = 0; offset < data.length; offset += CHUNK_SIZE) {
-      const chunk = standaloneBytes(data.slice(offset, offset + CHUNK_SIZE));
-      await characteristic.writeValueWithoutResponse(chunk);
-      if (offset + chunk.length < data.length) await wait(UNACKED_CHUNK_DELAY_MS);
-    }
-    await wait(FLUSH_DELAY_MS);
-  }
-
-  private async writeReferenceAcknowledged(data: Uint8Array) {
-    const characteristic = this.writeCharacteristic;
-    if (!characteristic || !this.device?.gatt?.connected) {
-      throw new Error("The printer disconnected before the acknowledged diagnostic started.");
-    }
-    if (!characteristic.properties.write) {
-      throw new Error("The printer does not expose acknowledged writes.");
-    }
-
-    for (let offset = 0; offset < data.length; offset += CHUNK_SIZE) {
-      const chunk = standaloneBytes(data.slice(offset, offset + CHUNK_SIZE));
-      if (characteristic.writeValueWithResponse) {
-        await characteristic.writeValueWithResponse(chunk);
-      } else if (characteristic.writeValue) {
-        await characteristic.writeValue(chunk);
-      } else {
-        throw new Error("The browser cannot perform acknowledged BLE writes.");
-      }
-      if (offset + chunk.length < data.length) await wait(UNACKED_CHUNK_DELAY_MS);
-    }
-    await wait(FLUSH_DELAY_MS);
   }
 
   async queryStatus() {
@@ -596,7 +457,7 @@ class HelloBlinkWebBluetoothTransport implements PrinterTransport {
       throw new Error(`Printer status notifications are unavailable on this connection${detail}`);
     }
 
-    return new Promise<HelloBlinkStatusResponse>(async (resolve, reject) => {
+    return new Promise<HelloBlinkStatusResponse>((resolve, reject) => {
       const timeout = window.setTimeout(() => {
         this.statusListeners.delete(onResponse);
         reject(new Error("No status response received within 2 seconds."));
@@ -608,179 +469,12 @@ class HelloBlinkWebBluetoothTransport implements PrinterTransport {
       };
       this.statusListeners.add(onResponse);
 
-      try {
-        await this.write(new Uint8Array([0x1e, 0x47, 0x03]));
-      } catch (error) {
+      void this.writeCommands([CMD_STATUS]).catch((error) => {
         window.clearTimeout(timeout);
         this.statusListeners.delete(onResponse);
         reject(error);
-      }
+      });
     });
-  }
-
-  async printDensityDiagnostic(arm: HelloBlinkDensityDiagnosticArm) {
-    if (!this.writeCharacteristic || !this.device?.gatt?.connected) {
-      throw new Error("Connect the printer before running the density diagnostic.");
-    }
-
-    const diagnostic = buildHelloBlinkDensityDiagnosticCommand(arm);
-    const summary = summarizeHelloBlinkPayload(diagnostic.command, diagnostic.raster);
-    console.info("[hello-blink] density diagnostic", { arm, ...summary });
-    // The previous diagnostic ends with this feed. Repeat it before the next
-    // band so sequential T2 arms remain visibly separated on one paper strip.
-    await this.write(buildHelloBlinkFeed(96));
-    await wait(POST_RASTER_DELAY_MS);
-    await this.write(diagnostic.command);
-    await wait(POST_RASTER_DELAY_MS);
-    await this.write(buildHelloBlinkFeed(96));
-    await wait(FLUSH_DELAY_MS);
-    return { arm, ...summary };
-  }
-
-  async printFullHeightDiagnosticNoFeed(arm: HelloBlinkDensityDiagnosticArm) {
-    return this.printHeightDiagnosticNoFeed(arm, FULL_HEIGHT_DIAGNOSTIC_HEIGHT);
-  }
-
-  async printHeightDiagnosticNoFeed(
-    arm: HelloBlinkDensityDiagnosticArm,
-    height: number,
-  ) {
-    if (!this.writeCharacteristic || !this.device?.gatt?.connected) {
-      throw new Error("Connect the printer before running the height diagnostic.");
-    }
-    if (!Number.isInteger(height) || height < 1 || height > FULL_HEIGHT_DIAGNOSTIC_HEIGHT) {
-      throw new Error(`Diagnostic height must be an integer from 1 to ${FULL_HEIGHT_DIAGNOSTIC_HEIGHT}.`);
-    }
-
-    const diagnostic = buildHelloBlinkDensityDiagnosticCommand(
-      arm,
-      height,
-    );
-    const summary = summarizeHelloBlinkPayload(diagnostic.command, diagnostic.raster);
-    console.info("[hello-blink] height diagnostic (no feed)", { arm, ...summary });
-    await this.write(diagnostic.command);
-    await wait(FLUSH_DELAY_MS);
-    return { arm, ...summary };
-  }
-
-  async printHeightDiagnostic(
-    arm: HelloBlinkDensityDiagnosticArm,
-    height: number,
-  ) {
-    const result = await this.printHeightDiagnosticNoFeed(arm, height);
-    await wait(POST_RASTER_DELAY_MS);
-    await this.write(buildHelloBlinkFeed(96));
-    await wait(FLUSH_DELAY_MS);
-    return result;
-  }
-
-  async printPartialRasterTimeoutDiagnostic(arm: HelloBlinkDensityDiagnosticArm) {
-    if (!this.writeCharacteristic || !this.device?.gatt?.connected) {
-      throw new Error("Connect the printer before running the partial-raster diagnostic.");
-    }
-
-    const fullDiagnostic = buildHelloBlinkDensityDiagnosticCommand(
-      arm,
-      FULL_HEIGHT_DIAGNOSTIC_HEIGHT,
-    );
-    const prefixLength = fullDiagnostic.command.length - fullDiagnostic.raster.pixels.length;
-    const sentRows = PARTIAL_RASTER_ROWS;
-    const command = fullDiagnostic.command.slice(
-      0,
-      prefixLength + fullDiagnostic.raster.rowBytes * sentRows,
-    );
-    console.info("[hello-blink] partial raster diagnostic (wait for timeout)", {
-      arm,
-      declaredRows: FULL_HEIGHT_DIAGNOSTIC_HEIGHT,
-      sentRows,
-      commandBytes: command.length,
-      prefixHex: hexBytes(command.subarray(0, prefixLength)),
-    });
-    await this.write(command);
-    await wait(PARTIAL_RASTER_WAIT_MS);
-    return {
-      arm,
-      declaredRows: FULL_HEIGHT_DIAGNOSTIC_HEIGHT,
-      sentRows,
-      commandBytes: command.length,
-    };
-  }
-
-  async printPacedFullHeightDiagnosticNoFeed(arm: HelloBlinkDensityDiagnosticArm) {
-    if (!this.writeCharacteristic || !this.device?.gatt?.connected) {
-      throw new Error("Connect the printer before running the paced diagnostic.");
-    }
-
-    const diagnostic = buildHelloBlinkDensityDiagnosticCommand(
-      arm,
-      FULL_HEIGHT_DIAGNOSTIC_HEIGHT,
-    );
-    const summary = summarizeHelloBlinkPayload(diagnostic.command, diagnostic.raster);
-    console.info("[hello-blink] paced full-height diagnostic (no feed)", {
-      arm,
-      chunkSize: PACED_CHUNK_SIZE,
-      chunkDelayMs: PACED_CHUNK_DELAY_MS,
-      ...summary,
-    });
-    await this.writePaced(diagnostic.command);
-    await wait(FLUSH_DELAY_MS);
-    return { arm, chunkSize: PACED_CHUNK_SIZE, chunkDelayMs: PACED_CHUNK_DELAY_MS, ...summary };
-  }
-
-  async printPacedFullHeightDiagnostic(arm: HelloBlinkDensityDiagnosticArm) {
-    const result = await this.printPacedFullHeightDiagnosticNoFeed(arm);
-    await wait(POST_RASTER_DELAY_MS);
-    await this.write(buildHelloBlinkFeed(96));
-    await wait(FLUSH_DELAY_MS);
-    return result;
-  }
-
-  async printReferenceDiagnostic() {
-    if (!this.writeCharacteristic || !this.device?.gatt?.connected) {
-      throw new Error("Connect the printer before running the reference diagnostic.");
-    }
-
-    const diagnostic = await buildReferenceTestPrintCommand();
-    const summary = summarizeHelloBlinkPayload(diagnostic.rasterCommand, diagnostic.raster);
-    console.info("[hello-blink] reference protocol diagnostic", {
-      ...summary,
-      image: "research/test-print.png",
-      commandBytes: diagnostic.command.length,
-      feedHex: hexBytes(diagnostic.command.subarray(diagnostic.rasterCommand.length)),
-      writeMode: "withoutResponse",
-      chunkSize: CHUNK_SIZE,
-      chunkDelayMs: UNACKED_CHUNK_DELAY_MS,
-    });
-    await this.writeReference(diagnostic.command);
-    return {
-      ...summary,
-      commandBytes: diagnostic.command.length,
-      feedHex: hexBytes(diagnostic.command.subarray(diagnostic.rasterCommand.length)),
-    };
-  }
-
-  async printAcknowledgedReferenceDiagnostic() {
-    if (!this.writeCharacteristic || !this.device?.gatt?.connected) {
-      throw new Error("Connect the printer before running the acknowledged diagnostic.");
-    }
-
-    const diagnostic = await buildReferenceTestPrintCommand();
-    const summary = summarizeHelloBlinkPayload(diagnostic.rasterCommand, diagnostic.raster);
-    console.info("[hello-blink] acknowledged reference diagnostic", {
-      ...summary,
-      image: "research/test-print.png",
-      commandBytes: diagnostic.command.length,
-      feedHex: hexBytes(diagnostic.command.subarray(diagnostic.rasterCommand.length)),
-      writeMode: "withResponse",
-      chunkSize: CHUNK_SIZE,
-      chunkDelayMs: UNACKED_CHUNK_DELAY_MS,
-    });
-    await this.writeReferenceAcknowledged(diagnostic.command);
-    return {
-      ...summary,
-      commandBytes: diagnostic.command.length,
-      feedHex: hexBytes(diagnostic.command.subarray(diagnostic.rasterCommand.length)),
-    };
   }
 
   async print(job: PrinterJob) {
@@ -788,19 +482,23 @@ class HelloBlinkWebBluetoothTransport implements PrinterTransport {
       await this.connect(job.target);
     }
 
-    const rasterCommand = buildHelloBlinkRasterCommand(job);
-    const summary = summarizeHelloBlinkPayload(rasterCommand, job.raster);
-    console.info("[hello-blink] print payload", summary);
+    const { prefix, lines, command } = buildHelloBlinkPrintStream(job);
+    const summary = summarizeHelloBlinkPayload(command, job.raster);
+    console.info("[hello-blink] print payload", {
+      ...summary,
+      prefixHex: hexBytes(prefix),
+      packetSize: BLE_PACKET_SIZE,
+      writeWithoutResponse: this.writeWithoutResponse,
+    });
     if (typeof globalThis !== "undefined") {
       (globalThis as { __helloBlinkLastPrint?: unknown }).__helloBlinkLastPrint = {
         ...summary,
-        command: rasterCommand,
+        command,
+        lines: lines.length,
       };
     }
 
-    await this.write(rasterCommand);
-    await wait(POST_RASTER_DELAY_MS);
-    await this.write(buildHelloBlinkFeed(job.options.feedDots));
+    await this.writeCommands(lines);
     await wait(FLUSH_DELAY_MS);
     return {
       message: `${job.options.copies} ${job.options.copies === 1 ? "copy" : "copies"} sent to HB-6A43. debug ${summary.height}x${summary.width} black=${summary.blackBits} xor=${summary.xor.toString(16).padStart(2, "0")} prefix=${summary.prefixHex} row0=${summary.firstRowHex}`,
@@ -819,92 +517,6 @@ export async function queryHelloBlinkStatus() {
   return helloBlinkTransport.queryStatus();
 }
 
-/** Prints a 64-row diagnostic band with one density variant. */
-export async function printHelloBlinkDensityDiagnostic(arm: HelloBlinkDensityDiagnosticArm) {
-  if (!helloBlinkTransport) {
-    throw new Error("The direct printer transport has not been registered.");
-  }
-  return helloBlinkTransport.printDensityDiagnostic(arm);
-}
-
-/** Prints a 384-row test job with no trailing line feeds for T3 measurement. */
-export async function printHelloBlinkFullHeightDiagnosticNoFeed(
-  arm: HelloBlinkDensityDiagnosticArm,
-) {
-  if (!helloBlinkTransport) {
-    throw new Error("The direct printer transport has not been registered.");
-  }
-  return helloBlinkTransport.printFullHeightDiagnosticNoFeed(arm);
-}
-
-/** Prints a complete diagnostic raster at a chosen height, with no feeds. */
-export async function printHelloBlinkHeightDiagnosticNoFeed(
-  arm: HelloBlinkDensityDiagnosticArm,
-  height: number,
-) {
-  if (!helloBlinkTransport) {
-    throw new Error("The direct printer transport has not been registered.");
-  }
-  return helloBlinkTransport.printHeightDiagnosticNoFeed(arm, height);
-}
-
-/** Prints a complete diagnostic raster at a chosen height, then feeds paper. */
-export async function printHelloBlinkHeightDiagnostic(
-  arm: HelloBlinkDensityDiagnosticArm,
-  height: number,
-) {
-  if (!helloBlinkTransport) {
-    throw new Error("The direct printer transport has not been registered.");
-  }
-  return helloBlinkTransport.printHeightDiagnostic(arm, height);
-}
-
-/** Declares 384 rows, sends 192, then waits 10 seconds without a trailing feed. */
-export async function printHelloBlinkPartialRasterTimeoutDiagnostic(
-  arm: HelloBlinkDensityDiagnosticArm,
-) {
-  if (!helloBlinkTransport) {
-    throw new Error("The direct printer transport has not been registered.");
-  }
-  return helloBlinkTransport.printPartialRasterTimeoutDiagnostic(arm);
-}
-
-/** Sends a 384-row test job as paced 20-byte chunks, with no trailing feeds. */
-export async function printHelloBlinkPacedFullHeightDiagnosticNoFeed(
-  arm: HelloBlinkDensityDiagnosticArm,
-) {
-  if (!helloBlinkTransport) {
-    throw new Error("The direct printer transport has not been registered.");
-  }
-  return helloBlinkTransport.printPacedFullHeightDiagnosticNoFeed(arm);
-}
-
-/** Sends a 384-row test as paced 182-byte/40-ms chunks, then feeds paper. */
-export async function printHelloBlinkPacedFullHeightDiagnostic(
-  arm: HelloBlinkDensityDiagnosticArm,
-) {
-  if (!helloBlinkTransport) {
-    throw new Error("The direct printer transport has not been registered.");
-  }
-  return helloBlinkTransport.printPacedFullHeightDiagnostic(arm);
-}
-
-/** Runs the reference YHK print sequence over write-without-response. */
-export async function printHelloBlinkReferenceDiagnostic() {
-  if (!helloBlinkTransport) {
-    throw new Error("The direct printer transport has not been registered.");
-  }
-  return helloBlinkTransport.printReferenceDiagnostic();
-}
-
-/** Runs the reference byte sequence using acknowledged BLE writes. */
-export async function printHelloBlinkAcknowledgedReferenceDiagnostic() {
-  if (!helloBlinkTransport) {
-    throw new Error("The direct printer transport has not been registered.");
-  }
-  return helloBlinkTransport.printAcknowledgedReferenceDiagnostic();
-}
-
 export function registerHelloBlinkWebBluetooth() {
   if (registered) return;
   registered = true;
@@ -913,55 +525,5 @@ export function registerHelloBlinkWebBluetooth() {
   if (typeof globalThis !== "undefined") {
     (globalThis as { __helloBlinkQueryStatus?: typeof queryHelloBlinkStatus })
       .__helloBlinkQueryStatus = queryHelloBlinkStatus;
-    (
-      globalThis as {
-        __helloBlinkPrintDensityDiagnostic?: typeof printHelloBlinkDensityDiagnostic;
-      }
-    ).__helloBlinkPrintDensityDiagnostic = printHelloBlinkDensityDiagnostic;
-    (
-      globalThis as {
-        __helloBlinkPrintFullHeightDiagnosticNoFeed?: typeof printHelloBlinkFullHeightDiagnosticNoFeed;
-      }
-    ).__helloBlinkPrintFullHeightDiagnosticNoFeed =
-      printHelloBlinkFullHeightDiagnosticNoFeed;
-    (
-      globalThis as {
-        __helloBlinkPrintHeightDiagnosticNoFeed?: typeof printHelloBlinkHeightDiagnosticNoFeed;
-      }
-    ).__helloBlinkPrintHeightDiagnosticNoFeed = printHelloBlinkHeightDiagnosticNoFeed;
-    (
-      globalThis as {
-        __helloBlinkPrintHeightDiagnostic?: typeof printHelloBlinkHeightDiagnostic;
-      }
-    ).__helloBlinkPrintHeightDiagnostic = printHelloBlinkHeightDiagnostic;
-    (
-      globalThis as {
-        __helloBlinkPrintPartialRasterTimeoutDiagnostic?: typeof printHelloBlinkPartialRasterTimeoutDiagnostic;
-      }
-    ).__helloBlinkPrintPartialRasterTimeoutDiagnostic =
-      printHelloBlinkPartialRasterTimeoutDiagnostic;
-    (
-      globalThis as {
-        __helloBlinkPrintPacedFullHeightDiagnosticNoFeed?: typeof printHelloBlinkPacedFullHeightDiagnosticNoFeed;
-      }
-    ).__helloBlinkPrintPacedFullHeightDiagnosticNoFeed =
-      printHelloBlinkPacedFullHeightDiagnosticNoFeed;
-    (
-      globalThis as {
-        __helloBlinkPrintPacedFullHeightDiagnostic?: typeof printHelloBlinkPacedFullHeightDiagnostic;
-      }
-    ).__helloBlinkPrintPacedFullHeightDiagnostic =
-      printHelloBlinkPacedFullHeightDiagnostic;
-    (
-      globalThis as {
-        __helloBlinkPrintReferenceDiagnostic?: typeof printHelloBlinkReferenceDiagnostic;
-      }
-    ).__helloBlinkPrintReferenceDiagnostic = printHelloBlinkReferenceDiagnostic;
-    (
-      globalThis as {
-        __helloBlinkPrintAcknowledgedReferenceDiagnostic?: typeof printHelloBlinkAcknowledgedReferenceDiagnostic;
-      }
-    ).__helloBlinkPrintAcknowledgedReferenceDiagnostic =
-      printHelloBlinkAcknowledgedReferenceDiagnostic;
   }
 }

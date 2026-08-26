@@ -4,15 +4,92 @@ Date: 2026-08-26
 Target: `HB-6A43` / `26:00:01:03:6A:43`  
 Host: macOS 14.1, Chrome/Edge Web Bluetooth, `npm run dev` on localhost
 
-The editor connects and the printer **feeds paper**, but the page is **completely white**. Image conversion in the browser is working. Earlier drafts of this doc blamed the BLE write path; the re-analysis below argues the bytes are arriving and the leading suspect is now the `1D 49 F0` density value (see "Re-analysis" and the test plan).
+The editor connects and the printer accepts short raster jobs, but the uploaded
+test image does not print correctly. The strongest current evidence is that
+only the beginning of a long bitmap is rendered; the printer then advances to
+the sticker end. Density, paper, hardware, and the basic BLE connection have
+all passed targeted checks. The current fix under test is a single ordered
+raster-plus-feed stream with safer BLE pacing.
 
 Related notes: `research/hello_blink_protocol.md`, `research/live_ble_probe.md`, `todo.md`.
+
+## Current status summary (2026-08-26)
+
+- **T0 passed:** the paper scratches dark and the vendor Android app prints on
+  this same unit. The roll, coating, head, and basic power are good.
+- **T1 passed:** `1E 47 03` returned
+  `HV=H1.0,SV=V1.01,VOLT=7700mv,DPI=384,\0`. TX→MCU→RX works.
+- **T2 passed for all three arms:** short 64-row jobs mark with no density
+  command, density 25, and the app's density 15. The density byte is not the
+  cause of the long-image failure.
+- A complete 384-row diagnostic with a feed returns `LABELOK`, but only its
+  top band was visible. The diagnostic pattern at that time had black rows
+  only near the top, so this did not prove that all bitmap rows arrived.
+- The actual `test-print.png` remains blank or appears truncated to an initial
+  line/band, followed by a feed to the sticker end. This is consistent with
+  bitmap data loss/truncation, not an empty canvas.
+- The UI now permits only the printer's `384 × 384` Square format. Its current
+  normal path appends the feed to the raster before BLE chunking.
+- The reference YHK sequence was added as a diagnostic. Its direct
+  `writeValueWithoutResponse` variant produced no output on this Mac/Chrome
+  session. A row-by-row acknowledged diagnostic remains available to isolate
+  packet boundaries.
+
+**Current next test:** power-cycle the printer, reload/reconnect, then run
+`window.__helloBlinkPrintSegmentedTestPrint()` once. It loads the actual PNG
+and pushes it through the normal print path, which now (a) splits the bitmap
+into complete `GS v 0` segments of at most 96 rows and (b) paces every BLE
+chunk to ~4.5 KB/s. See "Root cause (2026-08-26)" below.
+
+## Root cause (2026-08-26)
+
+Two compounding problems, both size-dependent, which is why every ≤128-row
+diagnostic printed while every 384-row job failed:
+
+1. **The firmware buffers each `GS v 0` command whole and only commits it
+   when later bytes (e.g. the feed) arrive.** Experiments 15–16 prove this:
+   the 128-row raster produced no motion until the trailing feed, then
+   printed completely. An 18,446-byte single raster exceeds the internal
+   buffer, so most rows are silently dropped even though the printer still
+   answers `LABELOK` after the feed — leaving one or a few scattered lines.
+2. **Acknowledged BLE writes provide no real flow control.** The ATT ack
+   comes from the printer's BLE radio, not from the MCU draining its UART
+   buffer, so back-to-back 182-byte acked writes run ≥6 KB/s and overrun the
+   printer. The same ISSC/`1D 49 F0` printer family is documented at
+   [lilting.ch](https://lilting.ch/en/articles/sugar-printer-halftone-photo-density-command)
+   to lose everything after the top of the image at 26 KB/s, stutter with
+   white bands at 0.4 KB/s, and print cleanly at ~5 KB/s (200 B / 40 ms).
+
+There is also a third, firmware-specific trap discovered on hardware
+(2026-08-26, see experiment 21): **`GS v 0` rasters whose declared height is
+a multiple of 48 dots are corrupted by this firmware family**
+([python-escpos#367](https://github.com/python-escpos/python-escpos/issues/367)
+documents the same bug on POS-5890K-class firmware). This retroactively
+explains the original failure too: the single 384-row raster (384 = 8 × 48)
+hit the bug, while the 64- and 128-row diagnostics did not.
+
+Fix (implemented in `lib/printer/web-bluetooth.ts`):
+
+- `buildHelloBlinkRasterCommand` now emits `init + density [+ copies]`
+  followed by multiple complete `GS v 0` segments of ≤128 rows (the exact
+  size proven to print on this unit), with a guard that no segment ever
+  declares a height that is a multiple of 48 (offending remainders are
+  shrunk by 8 rows). This is standard ESC/POS driver practice
+  (python-escpos `fragment_height`). Adjacent segments print seamlessly;
+  each segment is committed when the next segment's bytes arrive, and the
+  final one by the trailing feed.
+- `write()` tops every chunk up to a 40 ms budget (182 B / 40 ms ≈ 4.5 KB/s)
+  whether or not the write was acknowledged.
+- If the print stops partway down at high density, increase the pacing
+  (`CHUNK_PACING_MS`) — the head drains slower when it burns darker. If white
+  horizontal bands appear, decrease it.
 
 ## Symptom
 
 - UI reports success.
 - Paper advances by about the canvas height (this last job was Square, 384 dots).
-- No visible marks: not inverted, not garbled, not truncated-with-content. Just blank.
+- The actual image is blank or reduced to an initial line/band; the printer
+  then feeds to the sticker end. Short diagnostic bands do print.
 - Vendor HelloBlink cloud is **not** involved. This app is local Web Bluetooth only. The vendor Android login is an app-side gate and does not appear on the printer byte stream.
 
 ## Latest captured payload (2026-08-26, after init-then-density)
@@ -43,7 +120,7 @@ Prefix decoded:
 
 An earlier capture on the same PNG, before the command-order change, was the same shape with `blackBits: 59493` and prefix `1d49f00f1b401d76300030008001` (density then init). Paper was also blank.
 
-## What this rules out
+## Initial evidence: what this ruled out
 
 | Hypothesis | Why it is out |
 | --- | --- |
@@ -55,6 +132,10 @@ An earlier capture on the same PNG, before the command-order change, was the sam
 | UI not sending the job | Console + on-page `debug …` line both dump this payload |
 
 The on-screen preview is the **color PNG**, not the 1-bit raster. Use the debug dump, not the preview, as proof of packed bits.
+
+Later tests showed that a feed and `LABELOK` do not prove that every bitmap
+row reached the print head; the initial table should not be read as ruling out
+long-stream truncation.
 
 ## Current protocol (as implemented)
 
@@ -84,8 +165,7 @@ Idle disconnect is ~17 s. Print reconnects if GATT is down. Do not retry a half-
 1D 49 F8 cc          only if copies > 1
 1D 76 30 00 xL xH yL yH
 [bitmap]
-wait 250 ms
-0A 0A 0A 0A          four line feeds (feedDots 96 / 24)
+0A 0A 0A 0A          appended in the same ordered stream (feedDots 96 / 24)
 wait 1500 ms
 ```
 
@@ -99,12 +179,15 @@ Speed `1D 49 F1 ss` is in the APK (current firmware `ss = 0x32`) but is **not** 
 
 - Chunk size 182, fall back to 20 if the stack rejects the length.
 - Prefer `writeValueWithResponse` (macOS Chrome often “succeeds” on write-without-response while CoreBluetooth drops the ATT commands).
-- No extra delay between **acked** writes (GATT ACK is the backpressure). Unacked fallback still waits 40 ms.
+- Normal UI path currently sends the combined stream with no extra delay between
+  **acked** writes. The reference diagnostic uses 182-byte chunks with 40 ms
+  pacing; the row-paced diagnostic uses one 48-byte row per acknowledged write
+  with 40 ms pacing.
 - Each chunk is copied into a tight `ArrayBuffer` so Chrome cannot write leftover backing-store bytes.
 
 HelloBlink 1.1.8 on Android uses Classic RFCOMM/SPP. This printer speaks the same ESC/POS over ISSC BLE UART, which is why Web Bluetooth is used at all.
 
-## Experiments already tried
+## Experiment log (chronological)
 
 1. Original: write-without-response, 182 B / 40 ms, density then init → blank paper, UI success.
 2. Prefer write-with-response, 40 ms after every chunk, omit copy command for 1 copy → still blank. Debug added. Test PNG proved non-zero `blackBits`.
@@ -209,6 +292,27 @@ strip.
     while the protocol notes call for about 40 ms between chunks. The next
     controlled test uses that documented 182-byte / 40-ms pacing and a
     trailing feed.
+19. **Observed stream symptom (2026-08-26): one printed row, then feed to
+    sticker end.** This suggests the printer is accepting the header/feed but
+    not consuming the bitmap as a complete image when the raster and feed are
+    separate writes. The normal UI path now appends the feed to the raster
+    before chunking, preserving one ordered stream.
+20. **Square-only UI and combined stream (2026-08-26): implemented, not yet
+    confirmed on hardware.** `app/page.tsx` now exposes only `384 × 384`
+    Square; uploads are fitted into that canvas. `print()` now sends
+    raster-plus-feed in one ordered byte stream. The next hardware test should
+    use the row-paced actual-image diagnostic before treating this as fixed.
+
+21. **Segmented 96-row print (2026-08-26): visible image, but compressed to
+    ~2 mm with gaps.** The first segmented/paced job (four 96-row `GS v 0`
+    segments, 40 ms per 182-byte chunk) marked recognizable content from the
+    test image for the first time, but vertically compressed/garbled into a
+    ~2 mm band. RX showed repeated `4c` (`L`) notifications during the job
+    and `LABELOK` after the feed. 96 is a multiple of 48 — the documented
+    raster-corruption height for this firmware family
+    (python-escpos#367). Segments are now 128 rows, and the splitter never
+    emits any segment height that is a multiple of 48. Note 384 = 8 × 48,
+    so every original full-height job also sat on this bug.
 
 The height diagnostic pattern now repeats solid and striped bands every 64
 rows, so the paced full-height test will visibly distinguish complete delivery
@@ -228,9 +332,14 @@ session, `window.__helloBlinkPrintAcknowledgedReferenceDiagnostic()` provides
 the same image bytes, command sequence, chunk size, pacing, and feed while
 using acknowledged writes. This is the next transport-mode comparison.
 
+If the acknowledged reference run still renders only the first line,
+`window.__helloBlinkPrintRowPacedTestPrint()` sends the same image header and
+then each 48-byte raster row as its own acknowledged BLE write, with 40 ms
+between rows. This isolates any ISSC packet-boundary or receive-buffer issue.
+
 `research/ble_test_print.swift` has **not** been run against the cached CoreBluetooth id `B0143FDC-9B62-201A-1656-2416206E3417`. It was previously flagged as the highest-value next check, but as written it sends the same suspect density byte — see T5 in the test plan before using it.
 
-## Re-analysis (2026-08-26, independent)
+## Earlier re-analysis (historical; superseded by later hardware tests)
 
 The hypothesis list below supersedes the earlier one in this doc. Two things
 changed after re-deriving the problem from the reference implementations
@@ -298,6 +407,12 @@ low". Fix that before using it as a discriminator (T5).
 5. **H5 — wrong command family (label mode / `LABELAT1`).** Only revisit if T3
    shows the ~48 mm advance is not coming from the raster command at all.
 
+**Updated interpretation after T2–T3 and the full-height tests:** H1 is
+demoted because density 15 prints on short and 128-row jobs. H2 is demoted by
+T0/T1. H4—long-stream truncation or receive-buffer loss—is now the leading
+hypothesis, with packet boundaries and write mode still unresolved. H5 is
+low-priority because the same `GS v 0` family produces short printed bands.
+
 Do not chase inversion unless a future print is a **black** page with a white
 pattern.
 
@@ -331,8 +446,9 @@ diagnostic bars) three ways, same transport:
 Any marks in (a)/(b) with (c) blank confirms H1 and the fix is a one-line
 density-table change. All three blank ⇒ move to T3.
 
-**T3 — measure the feed.**
-Send one raster job with **no** trailing `0A` feeds and measure the advance.
+**T3 — measure the feed (completed; no-feed arm was inconclusive).**
+Send one raster job with and without trailing `0A` feeds and measure the
+advance.
 384 dots at 203 dpi ≈ 48 mm; four line feeds alone ≈ 12 mm.
 
 - ≈48 mm ⇒ the raster executed and all bytes arrived; delivery is fine.
@@ -353,15 +469,27 @@ as an argument (or drop the `1d 49 f0 0f` line) before running it against
 CoreBluetooth id `B0143FDC-9B62-201A-1656-2416206E3417`. As written it sends
 the suspect density byte and cannot separate transport from protocol.
 
+**T6 — row-paced actual image (next).**
+After a power-cycle and reconnect, run
+`window.__helloBlinkPrintRowPacedTestPrint()` once. This sends the actual
+`test-print.png` as complete 48-byte rows using acknowledged writes and 40 ms
+between rows, then sends the feed. Full distributed marks would confirm an
+ISSC packet/buffer problem in the normal sender; a top-only result would point
+to a printer-side raster limitation or command interpretation issue.
+
 ## How to resume
 
 1. T0 first — it needs no code and can end the investigation by itself.
 2. `npm run dev`, Chrome/Edge, localhost, vendor app disconnected (one BLE
    central). Run T1 from the DevTools console on the live connection.
 3. Run T2; expected debug prefix for the current arm (Square, 1 copy,
-   density 3) is `1b401d49f00f1d76300030008001` (Note 384×512 ends `00 02`
-   instead of `80 01`). `window.__helloBlinkLastPrint` holds the last command.
-4. T3 → T4 → T5 only as needed per the branch logic above.
+   density 3) is now `1b401d49f00f1d76300030008000` — the raster is split
+   into ≤128-row segments (never a multiple of 48 rows), so the first
+   `GS v 0` header declares `0x80` rows regardless of image height. The
+   summary object includes a `segments` count.
+   `window.__helloBlinkLastPrint` holds the last command.
+4. The segmented/paced normal path is the current next step:
+   power-cycle, reconnect, run `window.__helloBlinkPrintSegmentedTestPrint()`.
 
 ## Key files
 

@@ -10,10 +10,11 @@ import {
   isTestPrintBlack,
 } from "../research/generate-test-print.mjs";
 import {
-  buildHelloBlinkFeed,
-  buildHelloBlinkDensityDiagnosticCommand,
-  buildHelloBlinkReferenceDiagnosticCommand,
-  buildHelloBlinkRasterCommand,
+  CMD_TAG_NEXT,
+  buildHelloBlinkPrefix,
+  buildHelloBlinkPrintCommands,
+  buildHelloBlinkPrintStream,
+  densityByte,
   summarizeHelloBlinkPayload,
 } from "../lib/printer/web-bluetooth";
 
@@ -35,84 +36,104 @@ function job(overrides?: Partial<PrinterJob>): PrinterJob {
   };
 }
 
-test("encodes the HelloBlink density, copy, init, and GS v 0 headers", () => {
-  const command = buildHelloBlinkRasterCommand(job());
-  assert.deepEqual(Array.from(command.slice(0, 18)), [
-    0x1b, 0x40,
-    0x1d, 0x49, 0xf0, 0x0f,
+const RASTER_LINE_HEADER = [0x1d, 0x76, 0x30, 0x00, 0x30, 0x00, 0x01, 0x00];
+
+test("maps the UI density steps onto goodbye-blink's public profile", () => {
+  assert.equal(densityByte(1), 20);
+  assert.equal(densityByte(3), 25);
+  assert.equal(densityByte(5), 30);
+});
+
+test("sends density, copies, then init before the first one-row GS v 0", () => {
+  const { prefix, lines, command } = buildHelloBlinkPrintStream(job());
+  assert.deepEqual(Array.from(prefix), [
+    0x1d, 0x49, 0xf0, 25,
     0x1d, 0x49, 0xf8, 0x02,
-    0x1d, 0x76, 0x30, 0x00,
-    0x30, 0x00, 0x02, 0x00,
+    0x1b, 0x40,
   ]);
-  assert.equal(command.length, 18 + 96);
-  assert.deepEqual(Array.from(command.slice(18)), Array(96).fill(0xa5));
+  assert.equal(lines.length, 2);
+  assert.deepEqual(Array.from(command.slice(0, 18)), [
+    0x1d, 0x49, 0xf0, 25,
+    0x1d, 0x49, 0xf8, 0x02,
+    0x1b, 0x40,
+    ...RASTER_LINE_HEADER,
+  ]);
+  assert.deepEqual(Array.from(command.slice(18, 18 + 48)), Array(48).fill(0xa5));
 });
 
 test("omits the copy command for a single copy", () => {
-  const command = buildHelloBlinkRasterCommand(job({ options: { density: 3, copies: 1, feedDots: 96 } }));
-  assert.deepEqual(Array.from(command.slice(0, 14)), [
+  const prefix = buildHelloBlinkPrefix({ density: 3, copies: 1, feedDots: 96 });
+  assert.deepEqual(Array.from(prefix), [
+    0x1d, 0x49, 0xf0, 25,
     0x1b, 0x40,
-    0x1d, 0x49, 0xf0, 0x0f,
-    0x1d, 0x76, 0x30, 0x00,
-    0x30, 0x00, 0x02, 0x00,
   ]);
 });
 
-test("uses the vendor app's normal four-line final feed", () => {
-  assert.deepEqual(Array.from(buildHelloBlinkFeed(96)), [0x0a, 0x0a, 0x0a, 0x0a]);
+test("emits one GS v 0 command per row with height 1", () => {
+  const rowBytes = 48;
+  const height = 384;
+  const pixels = new Uint8Array(rowBytes * height);
+  for (let row = 0; row < height; row += 1) {
+    pixels.fill(row & 0xff, row * rowBytes, (row + 1) * rowBytes);
+  }
+  const { lines, command } = buildHelloBlinkPrintStream(
+    job({
+      raster: { width: 384, height, rowBytes, pixels },
+      options: { density: 3, copies: 1, feedDots: 96 },
+    }),
+  );
+
+  assert.equal(lines.length, height);
+  // prefix (6) + 384 * (8-byte header + 48 pixels) + LABELAT1 (8)
+  assert.equal(command.length, 6 + height * (8 + rowBytes) + CMD_TAG_NEXT.length);
+
+  const firstLine = lines[0];
+  assert.deepEqual(Array.from(firstLine.slice(6, 14)), RASTER_LINE_HEADER);
+  assert.equal(firstLine[14], 0);
+
+  const secondLine = lines[1];
+  assert.deepEqual(Array.from(secondLine.slice(0, 8)), RASTER_LINE_HEADER);
+  assert.equal(secondLine[8], 1);
+  assert.equal(secondLine.length, 8 + rowBytes);
 });
 
-test("builds the reference project's init, raster, and feed sequence", () => {
-  const diagnostic = buildHelloBlinkReferenceDiagnosticCommand(128);
-  const feedOffset = diagnostic.rasterCommand.length;
-
-  assert.deepEqual(Array.from(diagnostic.rasterCommand.slice(0, 10)), [
-    0x1b, 0x40, 0x1d, 0x76, 0x30, 0x00, 0x30, 0x00, 0x80, 0x00,
-  ]);
-  assert.deepEqual(Array.from(diagnostic.command.slice(feedOffset)), [
-    0x1b, 0x64, 0x04, 0x0a, 0x0a, 0x0a,
-  ]);
+test("appends LABELAT1 to the last raster line", () => {
+  const { lines, command } = buildHelloBlinkPrintStream(
+    job({ options: { density: 3, copies: 1, feedDots: 96 } }),
+  );
+  const last = lines[lines.length - 1];
+  assert.deepEqual(Array.from(last.slice(-CMD_TAG_NEXT.length)), Array.from(CMD_TAG_NEXT));
+  assert.deepEqual(
+    Array.from(command.slice(-CMD_TAG_NEXT.length)),
+    [0x4c, 0x41, 0x42, 0x45, 0x4c, 0x41, 0x54, 0x31],
+  );
 });
 
-test("builds all density diagnostic arms as 64-row raster jobs", () => {
-  const defaultArm = buildHelloBlinkDensityDiagnosticCommand("default");
-  const public25 = buildHelloBlinkDensityDiagnosticCommand("public25");
-  const current15 = buildHelloBlinkDensityDiagnosticCommand("current15");
-
-  assert.equal(defaultArm.command.length, 2 + 8 + 48 * 64);
-  assert.deepEqual(Array.from(defaultArm.command.slice(0, 10)), [
-    0x1b, 0x40, 0x1d, 0x76, 0x30, 0x00, 0x30, 0x00, 0x40, 0x00,
-  ]);
-  assert.deepEqual(Array.from(public25.command.slice(0, 14)), [
-    0x1b, 0x40, 0x1d, 0x49, 0xf0, 25, 0x1d, 0x76, 0x30, 0x00, 0x30, 0x00, 0x40, 0x00,
-  ]);
-  assert.deepEqual(Array.from(current15.command.slice(0, 14)), [
-    0x1b, 0x40, 0x1d, 0x49, 0xf0, 15, 0x1d, 0x76, 0x30, 0x00, 0x30, 0x00, 0x40, 0x00,
-  ]);
-  assert.ok(defaultArm.raster.pixels.some((byte) => byte !== 0));
-
-  const fullHeight = buildHelloBlinkDensityDiagnosticCommand("current15", 384);
-  assert.equal(fullHeight.command.length, 14 + 48 * 384);
-  assert.deepEqual(Array.from(fullHeight.command.slice(0, 14)), [
-    0x1b, 0x40, 0x1d, 0x49, 0xf0, 15, 0x1d, 0x76, 0x30, 0x00, 0x30, 0x00, 0x80, 0x01,
-  ]);
-  assert.equal(buildHelloBlinkDensityDiagnosticCommand("current15", 128).raster.height, 128);
+test("print stream bytes do not depend on BLE chunk size", () => {
+  const { lines, command } = buildHelloBlinkPrintStream(job());
+  const joined = new Uint8Array(lines.reduce((n, line) => n + line.length, 0));
+  let offset = 0;
+  for (const line of lines) {
+    joined.set(line, offset);
+    offset += line.length;
+  }
+  assert.deepEqual(Array.from(command), Array.from(joined));
 });
 
-test("rejects a raster with the wrong print-head width", () => {
+test("rejects a raster wider than the printer maximum", () => {
   assert.throws(
     () =>
-      buildHelloBlinkRasterCommand(
+      buildHelloBlinkPrintCommands(
         job({
           raster: {
-            width: 576,
+            width: 584,
             height: 1,
-            rowBytes: 72,
-            pixels: new Uint8Array(72),
+            rowBytes: 73,
+            pixels: new Uint8Array(73),
           },
         }),
       ),
-    /exactly 384 pixels wide/,
+    /multiple of 8 between 8 and 576/,
   );
 });
 
@@ -146,7 +167,7 @@ test("packs the diagnostic test print with MSB-first black bits", async () => {
   const raster = rgbaToMonochromeRaster(WIDTH, HEIGHT, rgba, true);
   assert.deepEqual(Array.from(raster.pixels), Array.from(packed.pixels));
 
-  const command = buildHelloBlinkRasterCommand(
+  const { command } = buildHelloBlinkPrintStream(
     job({
       raster,
       options: { density: 3, copies: 1, feedDots: 96 },
@@ -156,4 +177,5 @@ test("packs the diagnostic test print with MSB-first black bits", async () => {
   assert.equal(summary.prefixHex, expected.copies1PrefixHex);
   assert.equal(summary.blackBits, expected.blackBits);
   assert.equal(summary.height, HEIGHT);
+  assert.equal(summary.lines, HEIGHT);
 });
